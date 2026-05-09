@@ -1,0 +1,37 @@
+export interface Conversation {
+  id: string;
+  title: string | null;
+  participantIds: string[];
+  createdAt: string;
+  updatedAt: string;
+  lastMessageAt: string | null;
+  lastMessagePreview: string | null;
+}
+
+/**
+ * Outgoing bubbles only (API-computed).
+ * - `sent`: no recipient has `notifiedAt` yet (all offline + notify not applied, or pipeline pending).
+ * - `delivered`: at least one recipient has `notifiedAt`, and **no** recipient has `readAt` yet.
+ * - `read`: **at least one** recipient has `readAt` (“seen”).
+ */
+export type MessageReceiptStatus = 'sent' | 'delivered' | 'read';
+
+export interface Message {
+  id: string;
+  conversationId: string;
+  senderId: string;
+  body: string;
+  createdAt: string;
+  reactions: {
+    emoji: string;
+    userId: string;
+    createdAt: string;
+  }[];
+  receiptStatus?: MessageReceiptStatus;
+}
+
+export interface ApiClientContext {
+  baseUrl: string;
+  internalToken: string;
+  userId: string;
+}
