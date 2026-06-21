@@ -16,12 +16,19 @@ export interface Conversation {
  */
 export type MessageReceiptStatus = 'sent' | 'delivered' | 'read';
 
+export interface MessageAttachment {
+  mediaId: string;
+  mimeType?: string;
+  filename?: string;
+}
+
 export interface Message {
   id: string;
   conversationId: string;
   senderId: string;
   body: string;
   createdAt: string;
+  attachments?: MessageAttachment[];
   reactions: {
     emoji: string;
     userId: string;

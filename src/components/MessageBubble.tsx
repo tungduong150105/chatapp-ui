@@ -1,10 +1,13 @@
-import type { Message, MessageReceiptStatus } from '../lib/types';
+import type { ApiClientContext, Message, MessageAttachment, MessageReceiptStatus } from '../lib/types';
 
 import { UserAvatar } from './UserAvatar';
+import { MessageMedia } from './MessageMedia';
 import { initialFromUserId } from '../lib/avatarMeta';
 
 type MessageBubbleProps = {
   message: Message;
+  variant: 'text' | 'media';
+  attachment?: MessageAttachment;
   isOutbound: boolean;
   showSender: boolean;
   viewerUserId: string;
@@ -12,6 +15,7 @@ type MessageBubbleProps = {
   showAvatars?: boolean;
   /** Only the chronologically last outbound bubble shows delivery/read icon */
   showReceiptIcon?: boolean;
+  mediaCtx?: (ApiClientContext & { baseUrl: string }) | null;
 };
 
 /** Sent: hollow circle + outline tick only (no fill). */
@@ -93,15 +97,40 @@ const incomingBubble =
 
 export function MessageBubble({
   message,
+  variant,
+  attachment,
   isOutbound,
   showSender,
   viewerUserId,
   showAvatars = true,
   showReceiptIcon = false,
+  mediaCtx = null,
 }: MessageBubbleProps) {
   const receipt = message.receiptStatus ?? 'sent';
 
-  const body = <p className="m-0 whitespace-pre-wrap break-words">{message.body}</p>;
+  const textBubble =
+    variant === 'text' ? (
+      <div className={isOutbound ? outboundBubble : incomingBubble}>
+        <p className="m-0 whitespace-pre-wrap break-words">{message.body}</p>
+      </div>
+    ) : null;
+
+  const attachmentBlock =
+    variant === 'media' && attachment ? (
+      mediaCtx ? (
+        <MessageMedia
+          ctx={mediaCtx}
+          mediaId={attachment.mediaId}
+          mimeType={attachment.mimeType}
+          filename={attachment.filename}
+          standalone
+        />
+      ) : (
+        <p className="m-0 text-sm text-neutral-600 dark:text-neutral-300">
+          {attachment.filename ?? attachment.mediaId}
+        </p>
+      )
+    ) : null;
 
   const receiptPillClass =
     receipt === 'read'
@@ -120,7 +149,8 @@ export function MessageBubble({
           {message.senderId.slice(0, 8)}…
         </div>
       )}
-      <div className={isOutbound ? outboundBubble : incomingBubble}>{body}</div>
+      {attachmentBlock}
+      {textBubble}
       {isOutbound && showReceiptIcon && (
         <div className="mt-1 flex justify-end pr-1">
           <div className={receiptWrapClass}>

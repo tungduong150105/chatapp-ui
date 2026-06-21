@@ -1,4 +1,4 @@
-import type { ApiClientContext, Conversation, Message } from './types';
+import type { ApiClientContext, Conversation, Message, MessageAttachment } from './types';
 
 async function parseJson<T>(res: Response): Promise<T> {
   const text = await res.text();
@@ -12,8 +12,13 @@ async function handle<T>(res: Response): Promise<T> {
   if (!res.ok) {
     let detail = res.statusText;
     try {
-      const body = (await res.json()) as { message?: string };
-      if (typeof body?.message === 'string') {
+      const body = (await res.json()) as {
+        message?: string;
+        details?: { issues?: { path: string; message: string }[] };
+      };
+      if (body.details?.issues?.length) {
+        detail = body.details.issues.map((i) => `${i.path}: ${i.message}`).join('; ');
+      } else if (typeof body?.message === 'string') {
         detail = body.message;
       }
     } catch {
@@ -105,7 +110,7 @@ export async function listMessages(
 export async function sendMessage(
   ctx: ApiClientContext,
   conversationId: string,
-  body: string,
+  input: { body: string; attachments?: MessageAttachment[] },
 ): Promise<Message> {
   const res = await fetch(`${ctx.baseUrl}/conversations/${conversationId}/messages`, {
     method: 'POST',
@@ -114,7 +119,10 @@ export async function sendMessage(
       'x-internal-token': ctx.internalToken,
       'x-user-id': ctx.userId,
     },
-    body: JSON.stringify({ body }),
+    body: JSON.stringify({
+      body: input.body,
+      ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+    }),
   });
   const json = await handle<{ data: Message }>(res);
   return json.data;

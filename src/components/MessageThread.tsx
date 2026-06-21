@@ -1,20 +1,31 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { NavLink, useParams } from 'react-router-dom';
 
 import { useUser } from '../context/UserContext';
+import { useRealtime } from '../context/RealtimeContext';
 import { initialFromUserId } from '../lib/avatarMeta';
 import { getApiConfig, listMessages, markMessagesNotifyReceived, markMessagesRead, sendMessage } from '../lib/api';
 import { readAckCreatedAtForSync, saveReadAck } from '../lib/readAckStorage';
 import { isValidUserId } from '../lib/userId';
 import type { Conversation } from '../lib/types';
 import { Composer } from './Composer';
+import { ActivitySpinner } from './ActivitySpinner';
 import { MessageBubble } from './MessageBubble';
 import { UserAvatar } from './UserAvatar';
+import { getMultimediaConfig, uploadMedia } from '../lib/media';
+import { expandMessagesToRows, lastRowIndexByMessageId } from '../lib/messageRows';
+import { preloadThreadImages, waitForPaint } from '../lib/threadBootstrap';
+import type { MessageAttachment } from '../lib/types';
 
 const messagesPollMs = 3000;
+const threadBootstrapMinMs = 220;
+const threadMediaPreloadMs = 1200;
 
-function pollIntervalWhileVisible(): number | false {
+function pollIntervalWhileVisible(realtimeConnected: boolean): number | false {
+  if (realtimeConnected) {
+    return false;
+  }
   if (typeof document === 'undefined') {
     return messagesPollMs;
   }
@@ -30,11 +41,45 @@ type ThreadProps = {
 export function MessageThread({ apiMissing, conversation, conversationsQueryKey }: ThreadProps) {
   const { id: conversationId } = useParams<{ id: string }>();
   const { userId } = useUser();
+  const { connected: realtimeConnected } = useRealtime();
   const [draft, setDraft] = useState('');
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const [pendingAttachment, setPendingAttachment] = useState<MessageAttachment | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [showScrollDown, setShowScrollDown] = useState(false);
+  const [threadReady, setThreadReady] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const nearBottomRef = useRef(true);
   const queryClient = useQueryClient();
 
+  const isNearLatest = () => {
+    const el = scrollRef.current;
+    if (!el) {
+      return true;
+    }
+    return el.scrollTop < 96;
+  };
+
+  const scrollToLatest = (behavior: ScrollBehavior = 'auto') => {
+    const el = scrollRef.current;
+    if (!el) {
+      return;
+    }
+    if (behavior === 'auto') {
+      el.scrollTop = 0;
+      return;
+    }
+    el.scrollTo({ top: 0, behavior });
+  };
+
+  const updateScrollDownVisible = () => {
+    const nearLatest = isNearLatest();
+    nearBottomRef.current = nearLatest;
+    setShowScrollDown(!nearLatest);
+  };
+
   const api = useMemo(() => getApiConfig(), []);
+  const mediaApi = useMemo(() => getMultimediaConfig(), []);
   const ctx = useMemo(() => {
     if (!api || !userId || !isValidUserId(userId)) {
       return null;
@@ -46,7 +91,7 @@ export function MessageThread({ apiMissing, conversation, conversationsQueryKey 
     queryKey: ['messages', conversationId, userId],
     queryFn: () => listMessages(ctx!, conversationId!, { limit: 80 }),
     enabled: Boolean(ctx && conversationId && !apiMissing),
-    refetchInterval: pollIntervalWhileVisible,
+    refetchInterval: () => pollIntervalWhileVisible(realtimeConnected),
     refetchOnWindowFocus: 'always',
     refetchOnReconnect: 'always',
   });
@@ -69,18 +114,179 @@ export function MessageThread({ apiMissing, conversation, conversationsQueryKey 
 
   const conversationLastAt = conversation?.lastMessageAt ?? null;
 
+  const { threadRows, rowIndexByMessageId, lastOutboundMessageId, lastThreadRowKey } = useMemo(() => {
+    const raw = messagesQuery.data ?? [];
+    const messages = [...raw].reverse();
+    const rows = expandMessagesToRows(messages);
+    return {
+      threadRows: rows,
+      rowIndexByMessageId: lastRowIndexByMessageId(rows),
+      lastOutboundMessageId: [...messages].reverse().find((m) => m.senderId === userId)?.id,
+      lastThreadRowKey: rows.at(-1)?.rowKey ?? '',
+    };
+  }, [messagesQuery.data, userId]);
+
+  const groupChat = (conversation?.participantIds.length ?? 0) > 2;
+  const displayRows = useMemo(() => [...threadRows].reverse(), [threadRows]);
+
   const sendMut = useMutation({
-    mutationFn: (body: string) => sendMessage(ctx!, conversationId!, body),
+    mutationFn: async (input: { body: string; attachment?: MessageAttachment | null }) => {
+      if (input.attachment) {
+        await sendMessage(ctx!, conversationId!, {
+          body: '',
+          attachments: [input.attachment],
+        });
+      }
+      const text = input.body.trim();
+      if (text) {
+        await sendMessage(ctx!, conversationId!, { body: text });
+      }
+    },
     onSuccess: () => {
+      nearBottomRef.current = true;
+      setShowScrollDown(false);
       void queryClient.invalidateQueries({ queryKey: ['messages', conversationId, userId] });
       void queryClient.invalidateQueries({ queryKey: conversationsQueryKey });
       setDraft('');
+      setPendingAttachment(null);
+      setUploadError(null);
+      requestAnimationFrame(() => scrollToLatest('smooth'));
     },
   });
 
+  const handlePickFile = (file: File) => {
+    if (!ctx || !conversationId || !mediaApi) {
+      setUploadError('Multimedia service is not configured (VITE_MULTIMEDIA_SERVICE_URL).');
+      return;
+    }
+    setUploadError(null);
+    setUploading(true);
+    void uploadMedia(
+      { baseUrl: mediaApi.baseUrl, internalToken: mediaApi.internalToken, userId: ctx.userId },
+      conversationId,
+      file,
+    )
+      .then((meta) => {
+        setPendingAttachment({
+          mediaId: meta.id,
+          mimeType: meta.mimeType,
+          filename: meta.originalFilename,
+        });
+      })
+      .catch((err: unknown) => {
+        setUploadError(err instanceof Error ? err.message : 'Upload failed');
+        setPendingAttachment(null);
+      })
+      .finally(() => setUploading(false));
+  };
+
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messagesQuery.data?.length, conversationId]);
+    setThreadReady(false);
+    nearBottomRef.current = true;
+    setShowScrollDown(false);
+    setDraft('');
+    setPendingAttachment(null);
+    setUploadError(null);
+  }, [conversationId]);
+
+  useEffect(() => {
+    if (!conversationId || !ctx || threadReady) {
+      return;
+    }
+
+    if (messagesQuery.isError) {
+      void (async () => {
+        await waitForPaint();
+        setThreadReady(true);
+      })();
+      return;
+    }
+
+    if (messagesQuery.isLoading && !messagesQuery.data) {
+      return;
+    }
+    if (!messagesQuery.isFetched) {
+      return;
+    }
+
+    let cancelled = false;
+
+    void (async () => {
+      await new Promise<void>((resolve) => window.setTimeout(resolve, threadBootstrapMinMs));
+      if (cancelled) {
+        return;
+      }
+
+      if (mediaApi) {
+        await preloadThreadImages(
+          threadRows,
+          { ...ctx, baseUrl: mediaApi.baseUrl },
+          threadMediaPreloadMs,
+        );
+      }
+
+      if (cancelled) {
+        return;
+      }
+
+      await waitForPaint();
+      if (cancelled) {
+        return;
+      }
+
+      setThreadReady(true);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    conversationId,
+    ctx,
+    mediaApi,
+    threadReady,
+    messagesQuery.isLoading,
+    messagesQuery.isFetched,
+    messagesQuery.isError,
+    messagesQuery.data,
+    messagesQuery.dataUpdatedAt,
+    threadRows,
+  ]);
+
+  useLayoutEffect(() => {
+    if (!threadReady || !conversationId) {
+      return;
+    }
+    nearBottomRef.current = true;
+    setShowScrollDown(false);
+    scrollToLatest('auto');
+  }, [threadReady, conversationId, lastThreadRowKey]);
+
+  useEffect(() => {
+    if (!threadReady) {
+      return;
+    }
+
+    const content = scrollRef.current;
+    if (!content) {
+      return;
+    }
+
+    const observer = new ResizeObserver(() => {
+      if (!nearBottomRef.current) {
+        return;
+      }
+      window.requestAnimationFrame(() => {
+        if (nearBottomRef.current) {
+          scrollToLatest('auto');
+          updateScrollDownVisible();
+        }
+      });
+    });
+    observer.observe(content);
+
+    return () => observer.disconnect();
+  }, [threadReady, conversationId, threadRows.length]);
 
   useEffect(() => {
     if (!ctx || !conversationId || incomingIds.length === 0) {
@@ -149,17 +355,6 @@ export function MessageThread({ apiMissing, conversation, conversationsQueryKey 
     );
   }
 
-  const groupChat = (conversation?.participantIds.length ?? 0) > 2;
-  const raw = messagesQuery.data ?? [];
-  const messages = [...raw].reverse();
-
-  let lastOutboundIdx = -1;
-  messages.forEach((m, i) => {
-    if (m.senderId === userId) {
-      lastOutboundIdx = i;
-    }
-  });
-
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[#F2F2F7] dark:bg-neutral-950">
       <header className="flex shrink-0 items-center gap-2 border-b border-neutral-200/80 bg-white/80 px-2 py-2 backdrop-blur dark:border-neutral-800 dark:bg-neutral-900/80">
@@ -203,38 +398,93 @@ export function MessageThread({ apiMissing, conversation, conversationsQueryKey 
         <span className="hidden w-0 md:block" aria-hidden />
       </header>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
-        {messagesQuery.isError && (
-          <p className="text-center text-sm text-red-600">{(messagesQuery.error as Error).message}</p>
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        {!threadReady && (
+          <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#F2F2F7] dark:bg-neutral-950">
+            <ActivitySpinner />
+          </div>
         )}
-        {messagesQuery.isLoading && (
-          <p className="text-center text-sm text-neutral-500">Loading…</p>
+
+        {threadReady && (
+          <>
+            <div
+              key={conversationId}
+              ref={scrollRef}
+              onScroll={updateScrollDownVisible}
+              className="animate-thread-reveal flex min-h-0 flex-1 flex-col-reverse overflow-y-auto overscroll-contain px-3 py-3"
+            >
+              {messagesQuery.isError && (
+                <p className="text-center text-sm text-red-600">
+                  {(messagesQuery.error as Error).message}
+                </p>
+              )}
+              {displayRows.map((row) => {
+                const rowIndex = threadRows.findIndex((r) => r.rowKey === row.rowKey);
+                return (
+                  <MessageBubble
+                    key={row.rowKey}
+                    message={row.message}
+                    variant={row.kind}
+                    attachment={row.kind === 'media' ? row.attachment : undefined}
+                    isOutbound={row.message.senderId === userId}
+                    showSender={groupChat}
+                    viewerUserId={userId}
+                    showReceiptIcon={
+                      row.message.senderId === userId &&
+                      row.message.id === lastOutboundMessageId &&
+                      rowIndexByMessageId.get(row.message.id) === rowIndex
+                    }
+                    mediaCtx={mediaApi && ctx ? { ...ctx, baseUrl: mediaApi.baseUrl } : null}
+                  />
+                );
+              })}
+            </div>
+            {showScrollDown && (
+              <button
+                type="button"
+                onClick={() => {
+                  nearBottomRef.current = true;
+                  setShowScrollDown(false);
+                  scrollToLatest('smooth');
+                }}
+                className="absolute bottom-4 left-1/2 z-10 inline-flex h-9 w-9 -translate-x-1/2 items-center justify-center rounded-full bg-white text-lg text-[#007AFF] shadow-md ring-1 ring-black/10 dark:bg-neutral-800 dark:ring-white/10"
+                aria-label="Scroll to latest messages"
+              >
+                ↓
+              </button>
+            )}
+          </>
         )}
-        <div className="flex flex-col">
-          {messages.map((m, i) => (
-            <MessageBubble
-              key={m.id}
-              message={m}
-              isOutbound={m.senderId === userId}
-              showSender={groupChat}
-              viewerUserId={userId}
-              showReceiptIcon={m.senderId === userId && i === lastOutboundIdx}
-            />
-          ))}
-        </div>
-        <div ref={bottomRef} />
       </div>
 
       <Composer
         value={draft}
         onChange={setDraft}
         disabled={sendMut.isPending}
+        uploading={uploading}
+        mediaDisabled={!mediaApi}
+        pendingAttachment={pendingAttachment}
+        onClearAttachment={() => {
+          setPendingAttachment(null);
+          setUploadError(null);
+        }}
+        onPickFile={handlePickFile}
         onSend={() => {
           const t = draft.trim();
-          if (!t) return;
-          sendMut.mutate(t);
+          if (!t && !pendingAttachment) {
+            return;
+          }
+          sendMut.mutate({
+            body: t,
+            attachment: pendingAttachment,
+          });
         }}
       />
+      {uploadError && (
+        <p className="bg-amber-50 px-3 py-1 text-center text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-100">
+          {uploadError}
+        </p>
+      )}
       {sendMut.isError && (
         <p className="bg-red-50 px-3 py-1 text-center text-xs text-red-700 dark:bg-red-950 dark:text-red-200">
           {(sendMut.error as Error).message}

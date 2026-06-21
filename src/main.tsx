@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { BrowserRouter } from 'react-router-dom';
 
 import App from './App.tsx';
+import { RealtimeProvider } from './context/RealtimeContext';
 import { UserProvider } from './context/UserContext';
 import './index.css';
 
@@ -20,9 +21,11 @@ createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
       <UserProvider>
-        <BrowserRouter>
-          <App />
-        </BrowserRouter>
+        <RealtimeProvider>
+          <BrowserRouter>
+            <App />
+          </BrowserRouter>
+        </RealtimeProvider>
       </UserProvider>
     </QueryClientProvider>
   </StrictMode>,

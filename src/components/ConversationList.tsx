@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { NavLink } from 'react-router-dom';
 
 import { useUser } from '../context/UserContext';
+import { useRealtime } from '../context/RealtimeContext';
 import { peerAvatarMeta } from '../lib/avatarMeta';
 import { getApiConfig, listConversations } from '../lib/api';
 import { formatRelativeTime } from '../lib/formatTime';
@@ -24,6 +25,7 @@ type ConversationListProps = {
 
 export function ConversationList({ apiMissing, onOpenSettings, onNewChat }: ConversationListProps) {
   const { userId } = useUser();
+  const { connected: realtimeConnected } = useRealtime();
   const [filter, setFilter] = useState('');
   const [readAckTick, setReadAckTick] = useState(0);
 
@@ -43,7 +45,7 @@ export function ConversationList({ apiMissing, onOpenSettings, onNewChat }: Conv
     queryKey: conversationsQueryKey(userId),
     queryFn: () => listConversations(ctx!),
     enabled: Boolean(ctx && !apiMissing),
-    refetchInterval: 8000,
+    refetchInterval: realtimeConnected ? false : 8000,
   });
 
   const filtered = useMemo(() => {

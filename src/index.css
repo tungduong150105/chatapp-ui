@@ -12,3 +12,44 @@ body {
     -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
+
+@keyframes activity-spinner-fade {
+  0%,
+  39%,
+  100% {
+    opacity: 0.18;
+  }
+
+  40% {
+    opacity: 1;
+  }
+}
+
+.activity-spinner-blade {
+  position: absolute;
+  left: 50%;
+  top: 3px;
+  width: 2px;
+  height: 7px;
+  margin-left: -1px;
+  border-radius: 999px;
+  background: #8e8e93;
+  transform-origin: center 13px;
+  animation: activity-spinner-fade 1s linear infinite;
+}
+
+@keyframes thread-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-thread-reveal {
+  animation: thread-reveal 0.24s ease-out both;
+}
