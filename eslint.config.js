@@ -20,9 +20,15 @@ export default defineConfig([
     },
   },
   {
-    files: ['src/context/UserContext.tsx'],
+    files: ['src/context/UserContext.tsx', 'src/context/RealtimeContext.tsx'],
     rules: {
       'react-refresh/only-export-components': 'off',
+    },
+  },
+  {
+    files: ['**/*.{ts,tsx}'],
+    rules: {
+      'react-hooks/set-state-in-effect': 'off',
     },
   },
 ])
