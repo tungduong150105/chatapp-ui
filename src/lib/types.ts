@@ -1,7 +1,20 @@
+export interface UserProfile {
+  id: string;
+  email: string;
+  displayName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ConversationType = 'direct' | 'group';
+
 export interface Conversation {
   id: string;
+  type?: ConversationType;
   title: string | null;
   participantIds: string[];
+  createdBy?: string;
+  directKey?: string | null;
   createdAt: string;
   updatedAt: string;
   lastMessageAt: string | null;
@@ -42,3 +55,12 @@ export interface ApiClientContext {
   internalToken: string;
   userId: string;
 }
+
+export type UserServiceContext = {
+  baseUrl: string;
+  internalToken: string;
+};
+
+export type OpenDmLocationState = {
+  pendingPeer: UserProfile;
+};

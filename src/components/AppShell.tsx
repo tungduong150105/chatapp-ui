@@ -1,16 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { Outlet, useLocation } from 'react-router-dom';
 
 import { useUser } from '../context/UserContext';
 import { deletePresence, getApiConfig, postPresence } from '../lib/api';
 import { isValidUserId } from '../lib/userId';
 import { ConversationList } from './ConversationList';
-import { NewConversationModal } from './NewConversationModal';
+import { ComposeModal } from './ComposeModal';
 import { UserSettings } from './UserSettings';
 
 export function AppShell() {
   const location = useLocation();
-  const navigate = useNavigate();
   const { userId } = useUser();
   const isThread = /^\/c\//.test(location.pathname);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -88,11 +87,7 @@ export function AppShell() {
       </main>
 
       <UserSettings open={settingsOpen} onClose={() => setSettingsOpen(false)} />
-      <NewConversationModal
-        open={newOpen}
-        onClose={() => setNewOpen(false)}
-        onCreated={(id) => navigate(`/c/${id}`)}
-      />
+      <ComposeModal open={newOpen} onClose={() => setNewOpen(false)} />
     </div>
   );
 }

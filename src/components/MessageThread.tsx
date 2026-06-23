@@ -1,47 +1,67 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { NavLink, useParams } from 'react-router-dom';
 
 import { useUser } from '../context/UserContext';
 import { useRealtime } from '../context/RealtimeContext';
 import { initialFromUserId } from '../lib/avatarMeta';
-import { getApiConfig, listMessages, markMessagesNotifyReceived, markMessagesRead, sendMessage } from '../lib/api';
+import { getApiConfig, listMessages, markMessagesRead, sendMessage } from '../lib/api';
 import { readAckCreatedAtForSync, saveReadAck } from '../lib/readAckStorage';
 import { isValidUserId } from '../lib/userId';
 import type { Conversation } from '../lib/types';
 import { Composer } from './Composer';
 import { ActivitySpinner } from './ActivitySpinner';
+import { useUserProfile } from '../hooks/useUserProfile';
+import { getPeerId, isDirectConversation } from '../lib/conversationDisplay';
 import { MessageBubble } from './MessageBubble';
 import { UserAvatar } from './UserAvatar';
 import { getMultimediaConfig, uploadMedia } from '../lib/media';
 import { expandMessagesToRows, lastRowIndexByMessageId } from '../lib/messageRows';
 import { preloadThreadImages, waitForPaint } from '../lib/threadBootstrap';
 import type { MessageAttachment } from '../lib/types';
+import { refetchIntervalWithBackgroundBackup } from '../lib/polling';
 
-const messagesPollMs = 3000;
+const messagesPollVisibleMs = 3000;
+const messagesPollHiddenMs = 4000;
 const threadBootstrapMinMs = 220;
 const threadMediaPreloadMs = 1200;
-
-function pollIntervalWhileVisible(realtimeConnected: boolean): number | false {
-  if (realtimeConnected) {
-    return false;
-  }
-  if (typeof document === 'undefined') {
-    return messagesPollMs;
-  }
-  return document.visibilityState === 'visible' ? messagesPollMs : false;
-}
 
 type ThreadProps = {
   apiMissing: boolean;
   conversation?: Conversation;
   conversationsQueryKey: readonly unknown[];
+  pendingPeer?: { id: string; displayName: string; email: string };
+  isOpening?: boolean;
+  openError?: string | null;
+  onOpenErrorDismiss?: () => void;
 };
 
-export function MessageThread({ apiMissing, conversation, conversationsQueryKey }: ThreadProps) {
+export function MessageThread({
+  apiMissing,
+  conversation,
+  conversationsQueryKey,
+  pendingPeer,
+  isOpening = false,
+  openError,
+  onOpenErrorDismiss,
+}: ThreadProps) {
   const { id: conversationId } = useParams<{ id: string }>();
   const { userId } = useUser();
-  const { connected: realtimeConnected } = useRealtime();
+  const { connected: realtimeConnected, pushSeq } = useRealtime();
+  const peerId = conversation && userId ? getPeerId(conversation, userId) : pendingPeer?.id ?? null;
+  const peerProfile = useUserProfile(peerId);
+  const headerTitle = (() => {
+    if (pendingPeer) {
+      return pendingPeer.displayName;
+    }
+    if (conversation?.title?.trim()) {
+      return conversation.title.trim();
+    }
+    if (conversation && userId && isDirectConversation(conversation)) {
+      return peerProfile.data?.displayName ?? 'Message';
+    }
+    return 'Message';
+  })();
   const [draft, setDraft] = useState('');
   const [pendingAttachment, setPendingAttachment] = useState<MessageAttachment | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -50,6 +70,8 @@ export function MessageThread({ apiMissing, conversation, conversationsQueryKey 
   const [threadReady, setThreadReady] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const nearBottomRef = useRef(true);
+  /** Last message id we sent a read receipt for in this thread session. */
+  const readAckUpToRef = useRef<string | null>(null);
   const queryClient = useQueryClient();
 
   const isNearLatest = () => {
@@ -72,12 +94,6 @@ export function MessageThread({ apiMissing, conversation, conversationsQueryKey 
     el.scrollTo({ top: 0, behavior });
   };
 
-  const updateScrollDownVisible = () => {
-    const nearLatest = isNearLatest();
-    nearBottomRef.current = nearLatest;
-    setShowScrollDown(!nearLatest);
-  };
-
   const api = useMemo(() => getApiConfig(), []);
   const mediaApi = useMemo(() => getMultimediaConfig(), []);
   const ctx = useMemo(() => {
@@ -90,18 +106,14 @@ export function MessageThread({ apiMissing, conversation, conversationsQueryKey 
   const messagesQuery = useQuery({
     queryKey: ['messages', conversationId, userId],
     queryFn: () => listMessages(ctx!, conversationId!, { limit: 80 }),
-    enabled: Boolean(ctx && conversationId && !apiMissing),
-    refetchInterval: () => pollIntervalWhileVisible(realtimeConnected),
+    enabled: Boolean(ctx && conversationId && conversationId !== '_open' && !apiMissing && !isOpening),
+    refetchInterval: () =>
+      refetchIntervalWithBackgroundBackup(realtimeConnected, messagesPollVisibleMs, messagesPollHiddenMs),
+    refetchIntervalInBackground: true,
     refetchOnWindowFocus: 'always',
     refetchOnReconnect: 'always',
   });
 
-  const incomingIds = useMemo(() => {
-    if (!messagesQuery.data?.length) {
-      return [] as string[];
-    }
-    return messagesQuery.data.filter((m) => m.senderId !== userId).map((m) => m.id);
-  }, [messagesQuery.data, userId]);
 
   const firstMessageId = messagesQuery.data?.[0]?.id;
   const firstMessageCreatedAt = messagesQuery.data?.[0]?.createdAt;
@@ -114,6 +126,42 @@ export function MessageThread({ apiMissing, conversation, conversationsQueryKey 
 
   const conversationLastAt = conversation?.lastMessageAt ?? null;
 
+  const flushReadAck = useCallback(() => {
+    if (!ctx || !conversationId || !userId || !readAnchor || !threadReady) {
+      return;
+    }
+    if (document.visibilityState !== 'visible') {
+      return;
+    }
+    if (readAckUpToRef.current === readAnchor.id) {
+      return;
+    }
+    const isOpeningThread = readAckUpToRef.current === null;
+    if (!isOpeningThread && !nearBottomRef.current) {
+      return;
+    }
+    void markMessagesRead(ctx, conversationId, readAnchor.id)
+      .then(() => {
+        readAckUpToRef.current = readAnchor.id;
+        saveReadAck(userId, conversationId, {
+          messageId: readAnchor.id,
+          createdAt: readAckCreatedAtForSync(readAnchor.createdAt, conversationLastAt),
+        });
+        void queryClient.invalidateQueries({ queryKey: ['conversations', userId] });
+      })
+      .catch(() => {});
+  }, [ctx, conversationId, userId, readAnchor, conversationLastAt, queryClient, threadReady]);
+
+  const updateScrollDownVisible = useCallback(() => {
+    const nearLatest = isNearLatest();
+    const wasNearBottom = nearBottomRef.current;
+    nearBottomRef.current = nearLatest;
+    setShowScrollDown(!nearLatest);
+    if (!wasNearBottom && nearLatest) {
+      flushReadAck();
+    }
+  }, [flushReadAck]);
+
   const { threadRows, rowIndexByMessageId, lastOutboundMessageId, lastThreadRowKey } = useMemo(() => {
     const raw = messagesQuery.data ?? [];
     const messages = [...raw].reverse();
@@ -124,7 +172,7 @@ export function MessageThread({ apiMissing, conversation, conversationsQueryKey 
       lastOutboundMessageId: [...messages].reverse().find((m) => m.senderId === userId)?.id,
       lastThreadRowKey: rows.at(-1)?.rowKey ?? '',
     };
-  }, [messagesQuery.data, userId]);
+  }, [messagesQuery.data, userId, pushSeq]);
 
   const groupChat = (conversation?.participantIds.length ?? 0) > 2;
   const displayRows = useMemo(() => [...threadRows].reverse(), [threadRows]);
@@ -183,6 +231,7 @@ export function MessageThread({ apiMissing, conversation, conversationsQueryKey 
   useEffect(() => {
     setThreadReady(false);
     nearBottomRef.current = true;
+    readAckUpToRef.current = null;
     setShowScrollDown(false);
     setDraft('');
     setPendingAttachment(null);
@@ -289,13 +338,6 @@ export function MessageThread({ apiMissing, conversation, conversationsQueryKey 
   }, [threadReady, conversationId, threadRows.length]);
 
   useEffect(() => {
-    if (!ctx || !conversationId || incomingIds.length === 0) {
-      return;
-    }
-    void markMessagesNotifyReceived(ctx, conversationId, incomingIds).catch(() => {});
-  }, [ctx, conversationId, incomingIds]);
-
-  useEffect(() => {
     if (!conversationId || !userId || apiMissing || !ctx) {
       return;
     }
@@ -314,26 +356,17 @@ export function MessageThread({ apiMissing, conversation, conversationsQueryKey 
   }, [conversationId, userId, apiMissing, ctx, queryClient]);
 
   useEffect(() => {
-    if (!ctx || !conversationId || !userId || !readAnchor) {
+    flushReadAck();
+  }, [flushReadAck]);
+
+  useEffect(() => {
+    if (!threadReady) {
       return;
     }
-    let cancelled = false;
-    void markMessagesRead(ctx, conversationId, readAnchor.id)
-      .then(() => {
-        if (cancelled) {
-          return;
-        }
-        saveReadAck(userId, conversationId, {
-          messageId: readAnchor.id,
-          createdAt: readAckCreatedAtForSync(readAnchor.createdAt, conversationLastAt),
-        });
-        void queryClient.invalidateQueries({ queryKey: ['conversations', userId] });
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [ctx, conversationId, userId, readAnchor, conversationLastAt, queryClient]);
+    const onVisible = () => flushReadAck();
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [flushReadAck, threadReady]);
 
   if (!conversationId) {
     return null;
@@ -364,7 +397,17 @@ export function MessageThread({ apiMissing, conversation, conversationsQueryKey 
         >
           ‹ Messages
         </NavLink>
-        {conversation && conversation.participantIds.length > 0 && (
+        {pendingPeer && (
+          <div className="hidden shrink-0 md:flex">
+            <UserAvatar
+              seed={pendingPeer.id}
+              initial={initialFromUserId(pendingPeer.id)}
+              size="xs"
+              ariaLabel={pendingPeer.displayName}
+            />
+          </div>
+        )}
+        {conversation && conversation.participantIds.length > 0 && !pendingPeer && (
           <div className="hidden shrink-0 items-center md:flex">
             <div className="flex -space-x-1.5">
               {conversation.participantIds.slice(0, 4).map((pid, i) => (
@@ -393,7 +436,7 @@ export function MessageThread({ apiMissing, conversation, conversationsQueryKey 
           </div>
         )}
         <div className="min-w-0 flex-1 truncate px-1 text-center text-[1.05rem] font-semibold tracking-tight md:text-left">
-          {conversation?.title?.trim() || 'iMessage'}
+          {headerTitle}
         </div>
         <span className="hidden w-0 md:block" aria-hidden />
       </header>
@@ -457,10 +500,21 @@ export function MessageThread({ apiMissing, conversation, conversationsQueryKey 
         )}
       </div>
 
+      {openError && (
+        <div className="shrink-0 border-t border-red-200 bg-red-50 px-3 py-2 text-center text-sm text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300">
+          {openError}
+          {onOpenErrorDismiss && (
+            <button type="button" onClick={onOpenErrorDismiss} className="ml-2 underline">
+              Back
+            </button>
+          )}
+        </div>
+      )}
+
       <Composer
         value={draft}
         onChange={setDraft}
-        disabled={sendMut.isPending}
+        disabled={sendMut.isPending || isOpening}
         uploading={uploading}
         mediaDisabled={!mediaApi}
         pendingAttachment={pendingAttachment}

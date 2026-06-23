@@ -69,7 +69,7 @@ export async function getConversation(ctx: ApiClientContext, id: string): Promis
 
 export async function createConversation(
   ctx: ApiClientContext,
-  input: { title?: string; participantIds: string[] },
+  input: { title?: string; participantIds: string[]; type?: 'direct' | 'group' },
 ): Promise<Conversation> {
   const res = await fetch(`${ctx.baseUrl}/conversations`, {
     method: 'POST',

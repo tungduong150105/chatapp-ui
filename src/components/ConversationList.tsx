@@ -4,10 +4,13 @@ import { NavLink } from 'react-router-dom';
 
 import { useUser } from '../context/UserContext';
 import { useRealtime } from '../context/RealtimeContext';
+import { useUserProfile } from '../hooks/useUserProfile';
 import { peerAvatarMeta } from '../lib/avatarMeta';
+import { getPeerId } from '../lib/conversationDisplay';
 import { getApiConfig, listConversations } from '../lib/api';
 import { formatRelativeTime } from '../lib/formatTime';
 import { conversationHasUnread, READ_ACK_EVENT } from '../lib/readAckStorage';
+import { refetchIntervalWithBackgroundBackup } from '../lib/polling';
 import { conversationsQueryKey } from '../lib/queryKeys';
 import { isValidUserId } from '../lib/userId';
 import type { Conversation } from '../lib/types';
@@ -25,7 +28,7 @@ type ConversationListProps = {
 
 export function ConversationList({ apiMissing, onOpenSettings, onNewChat }: ConversationListProps) {
   const { userId } = useUser();
-  const { connected: realtimeConnected } = useRealtime();
+  const { connected: realtimeConnected, pushSeq } = useRealtime();
   const [filter, setFilter] = useState('');
   const [readAckTick, setReadAckTick] = useState(0);
 
@@ -45,7 +48,9 @@ export function ConversationList({ apiMissing, onOpenSettings, onNewChat }: Conv
     queryKey: conversationsQueryKey(userId),
     queryFn: () => listConversations(ctx!),
     enabled: Boolean(ctx && !apiMissing),
-    refetchInterval: realtimeConnected ? false : 8000,
+    refetchInterval: () => refetchIntervalWithBackgroundBackup(realtimeConnected, 8000, 4000),
+    refetchIntervalInBackground: true,
+    refetchOnWindowFocus: 'always',
   });
 
   const filtered = useMemo(() => {
@@ -62,7 +67,7 @@ export function ConversationList({ apiMissing, onOpenSettings, onNewChat }: Conv
       const prev = (c.lastMessagePreview ?? '').toLowerCase();
       return title.includes(t) || prev.includes(t);
     });
-  }, [q.data, filter]);
+  }, [q.data, filter, pushSeq]);
 
   void readAckTick;
   const hasAnyUnread = Boolean(
@@ -134,7 +139,17 @@ export function ConversationList({ apiMissing, onOpenSettings, onNewChat }: Conv
 }
 
 function ConversationRow({ c, userId }: { c: Conversation; userId: string | null }) {
-  const title = c.title?.trim() || 'iMessage';
+  const peerId = userId && isValidUserId(userId) ? getPeerId(c, userId) : null;
+  const peerProfile = useUserProfile(peerId);
+  const title = (() => {
+    if (c.title?.trim()) {
+      return c.title.trim();
+    }
+    if (peerId) {
+      return peerProfile.data?.displayName ?? 'Message';
+    }
+    return 'Message';
+  })();
   const sub = c.lastMessagePreview || 'No messages yet';
   const time = formatRelativeTime(c.lastMessageAt);
   const unread =
